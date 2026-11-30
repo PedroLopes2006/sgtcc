@@ -4,6 +4,8 @@ Endpoints dos Sprints 3 e 4 — US01, US03, US04, US05, US06, US08, US10 e US11.
 As views ficam finas de propósito: validam entrada, chamam core.services e
 devolvem o estado resultante. As regras de negócio estão em services.py.
 """
+from functools import wraps
+
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.shortcuts import get_object_or_404
@@ -17,19 +19,34 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 
 from . import services
-from .models import Entrega, Perfil, StatusTema, TCC, Tema, Usuario
+from .models import Entrega, Perfil, StatusTema, TCC, Tema, TrabalhoFinal, Usuario
 from .permissions import EhAluno, EhOrientador
 from .serializers import (
+    HistoricoTCCSerializer,
+    ReprovacaoSerializer,
+    TrabalhoFinalSerializer,
+    situacao_do_trabalho_final_do_aluno,
+    ReatribuicaoSerializer,
+    AvisoSerializer,
     CadastroSerializer,
+    NovaSenhaSerializer,
+    NovoEmailSerializer,
+    NovoNomeSerializer,
+    VinculoTelegramSerializer,
+    ComentarioSerializer,
     CriacaoEntregaSerializer,
     EnvioDeVersaoSerializer,
     EntregaSerializer,
     EventoSerializer,
+    ItemFilaRevisaoSerializer,
     LoginSerializer,
+    NovaPrioridadeSerializer,
+    NovoComentarioSerializer,
     OrientadorResumoSerializer,
     OrientandoSerializer,
     PropostaTemaSerializer,
     ReenvioTemaSerializer,
+    RevisaoEntregaSerializer,
     SolicitacaoAjusteSerializer,
     SolicitacaoCorrecaoSerializer,
     TCCSerializer,
@@ -42,6 +59,7 @@ from .serializers import (
 def traduzir_erros_de_dominio(funcao):
     """Converte as exceções do Django levantadas em services para erros da API."""
 
+    @wraps(funcao)
     def wrapper(*args, **kwargs):
         try:
             return funcao(*args, **kwargs)
@@ -76,18 +94,94 @@ class LoginView(TokenObtainPairView):
     serializer_class = LoginSerializer
 
 
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+@traduzir_erros_de_dominio
+def eu(request):
+    """
+    Dados do usuário logado — o front usa o perfil para escolher o painel.
+
+    EXTRA (fora dos requisitos): PATCH troca só o nome. E-mail e perfil não mudam (RNF04).
+    """
+    if request.method == "PATCH":
+        dados = NovoNomeSerializer(data=request.data)
+        dados.is_valid(raise_exception=True)
+        services.atualizar_nome(usuario=request.user, nome=dados.validated_data["nome"])
+    return Response(UsuarioSerializer(request.user).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@traduzir_erros_de_dominio
+def alterar_email(request):
+    """EXTRA (fora dos requisitos) — troca o e-mail de login, pedindo a senha atual. RNF03, RNF04."""
+    dados = NovoEmailSerializer(data=request.data)
+    dados.is_valid(raise_exception=True)
+    services.atualizar_email(usuario=request.user, **dados.validated_data)
+    return Response(UsuarioSerializer(request.user).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@traduzir_erros_de_dominio
+def alterar_senha(request):
+    """EXTRA (fora dos requisitos) — troca a senha conferindo a atual. RNF03."""
+    dados = NovaSenhaSerializer(data=request.data)
+    dados.is_valid(raise_exception=True)
+    services.alterar_senha(usuario=request.user, **dados.validated_data)
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@traduzir_erros_de_dominio
+def vincular_telegram(request):
+    """
+    US02 CA1 / RF02 — vincula o chat_id do Telegram ao perfil (vazio desvincula).
+
+    Ao vincular, o sistema manda uma mensagem de teste; `teste` diz se ela chegou ao
+    Telegram ("enviada") ou não ("falhou"). O vínculo fica gravado nos dois casos.
+    """
+    dados = VinculoTelegramSerializer(data=request.data)
+    dados.is_valid(raise_exception=True)
+    teste = services.vincular_telegram(usuario=request.user, chat_id=dados.validated_data["chat_id"])
+    return Response({**UsuarioSerializer(request.user).data, "teste": teste})
+
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
-def eu(request):
-    """Dados do usuário logado — o front usa o perfil para escolher o painel."""
-    return Response(UsuarioSerializer(request.user).data)
+def avisos(request):
+    """
+    EXTRA (fora dos requisitos) — a aba de Avisos, alternativa ao Telegram (US02).
+
+    Lê os `Evento` do log (RN10, RF18) que interessam ao usuário (RNF04).
+    """
+    itens, nao_lidos, vistos_ate = services.avisos_do_usuario(request.user)
+    return Response(
+        {
+            "nao_lidos": nao_lidos,
+            "avisos": AvisoSerializer(itens, many=True, context={"vistos_ate": vistos_ate}).data,
+        }
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def marcar_avisos_lidos(request):
+    """EXTRA (fora dos requisitos) — marca todos os avisos de agora como vistos."""
+    services.marcar_avisos_como_lidos(request.user)
+    return Response({"nao_lidos": 0})
 
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def listar_orientadores(request):
-    """US03 CA1 — o aluno precisa escolher entre orientadores cadastrados."""
-    orientadores = Usuario.objects.filter(perfil=Perfil.ORIENTADOR, is_active=True)
+    """
+    US03 CA1 — o aluno precisa escolher entre orientadores cadastrados.
+
+    A conta do administrador não entra na lista (veja `orientadores_disponiveis`).
+    """
+    orientadores = Usuario.objects.orientadores_disponiveis()
     return Response(OrientadorResumoSerializer(orientadores, many=True).data)
 
 
@@ -256,10 +350,19 @@ class SinalizarProntaView(APIView):
 
 
 class VersoesView(APIView):
-    """US06 — POST /api/entregas/<id>/versoes/"""
+    """US06 (envio) e US07 (histórico) de versões de uma entrega."""
 
     permission_classes = [IsAuthenticated, EhAluno]
     parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request, entrega_id):
+        """US07 CA1–CA2: lista os arquivos da própria entrega, do mais antigo ao mais novo."""
+        entrega = get_object_or_404(Entrega.objects.select_related("tcc"), id=entrega_id)
+        if entrega.tcc.aluno_id != request.user.id:
+            raise PermissionDenied("Esta entrega não pertence a você.")
+
+        versoes = entrega.versoes.order_by("data_envio", "id")
+        return Response(VersaoSerializer(versoes, many=True, context={"request": request}).data)
 
     @traduzir_erros_de_dominio
     def post(self, request, entrega_id):
@@ -274,7 +377,10 @@ class VersoesView(APIView):
         )
         entrega.refresh_from_db()
         return Response(
-            {"versao": VersaoSerializer(versao).data, "entrega": EntregaSerializer(entrega).data},
+            {
+                "versao": VersaoSerializer(versao, context={"request": request}).data,
+                "entrega": EntregaSerializer(entrega, context={"request": request}).data,
+            },
             status=status.HTTP_201_CREATED,
         )
 
@@ -325,6 +431,31 @@ class SolicitarCorrecaoView(APIView):
         return Response(EntregaSerializer(entrega).data)
 
 
+class ComentarioAdicionalView(APIView):
+    """
+    US11 / RF10 — POST /api/entregas/<id>/comentarios/
+
+    Registra um comentário a mais na entrega, sem mudar o estado dela.
+    RNF04: exclusivo de orientadores. RN05, RN06 e RN07 são aplicadas no service.
+    RN14: comentários só são criados; não há rota para editar ou remover.
+    """
+
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def post(self, request, entrega_id):
+        serializer = NovoComentarioSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        entrega = get_object_or_404(Entrega, id=entrega_id)
+        comentario = services.adicionar_comentario_entrega(
+            orientador=request.user,
+            entrega=entrega,
+            comentario=serializer.validated_data["comentario"],
+        )
+        return Response(ComentarioSerializer(comentario).data, status=status.HTTP_201_CREATED)
+
+
 # ---------------------------------------------------------------- log
 
 
@@ -335,3 +466,251 @@ def meus_eventos(request):
     tcc = TCC.objects.filter(aluno=request.user).first()
     eventos = tcc.eventos.all() if tcc else []
     return Response(EventoSerializer(eventos, many=True).data)
+
+# ---------------------------------------------------------------- US12
+class AprovarEntregaView(APIView):
+    """US12 CA1–CA2 / RF11, RF16–18 / RN05, RN06, RN10 / RNF04, RNF12."""
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def post(self, request, entrega_id):
+        """US12 CA1–CA2 / RF11, RF16–18 / RN05, RN06, RN10 / RNF04, RNF12."""
+        entrega = get_object_or_404(Entrega, pk=entrega_id)
+        entrega = services.aprovar_entrega(orientador=request.user, entrega=entrega)
+        return Response(EntregaSerializer(entrega, context={"request": request}).data)
+
+
+# ---------------------------------------------------------------- US15
+class ReatribuirOrientadorView(APIView):
+    """US15 CA1–CA3 / RF14 / RN05, RN08, RN09, RN15, RN10 / RNF04."""
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def post(self, request, tcc_id):
+        """US15 CA1–CA3 / RF14 / RN05, RN08, RN09, RN15, RN10 / RNF04."""
+        serializer = ReatribuicaoSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        tcc = get_object_or_404(TCC, pk=tcc_id)
+        nova = services.reatribuir_orientador(
+            orientador=request.user, tcc=tcc,
+            novo_orientador=serializer.validated_data["novo_orientador"],
+        )
+        return Response({"id": nova.pk, "orientador": nova.orientador_id}, status=201)
+
+
+class HistoricoOrientandoView(APIView):
+    """US15 CA2 / RF14 / RN05, RN08 / RNF04."""
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def get(self, request, tcc_id):
+        """US15 CA2 / RF14 / RN05, RN08 / RNF04."""
+        tcc = get_object_or_404(TCC, pk=tcc_id)
+        tcc = services.consultar_historico(orientador=request.user, tcc=tcc)
+        return Response(HistoricoTCCSerializer(tcc, context={"request": request}).data)
+
+
+# ---------------------------------------------------------------- US09 — fila de revisão
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, EhOrientador])
+def fila_revisao(request):
+    """
+    US09 CA1 e CA2 — GET /api/fila-revisao/
+
+    RNF04: exclusivo de orientadores. RN05 e RN06 (só orientandos ativos, só a
+    primeira entrega pendente de cada aluno) e a ordem de chegada são aplicadas
+    em services.fila_de_revisao. Sem pendência, devolve a lista vazia (CA2).
+    """
+    entregas = services.fila_de_revisao(orientador=request.user)
+    return Response(
+        ItemFilaRevisaoSerializer(entregas, many=True, context={"request": request}).data
+    )
+
+
+# ---------------------------------------------------------------- EXTRA — tela de Revisão
+# Fora dos requisitos do documento: a tela de Revisão vem do protótipo do Figma.
+
+
+class RevisaoEntregaView(APIView):
+    """
+    EXTRA (protótipo) — GET /api/entregas/<id>/revisao/
+
+    A entrega aberta na tela de Revisão do orientador: aluno, versões,
+    comentários e as ações possíveis agora. Só leitura; as ações em si usam os
+    endpoints das US10, US11, US12 e US13.
+    RNF04: exclusivo de orientadores. RN05: só o orientador ativo do TCC.
+    """
+
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def get(self, request, entrega_id):
+        entrega = get_object_or_404(Entrega.objects.select_related("tcc__aluno"), id=entrega_id)
+        entrega = services.consultar_revisao(orientador=request.user, entrega=entrega)
+        return Response(RevisaoEntregaSerializer(entrega, context={"request": request}).data)
+
+
+# ---------------------------------------------------------------- EXTRA — prioridade na fila
+# Fora dos requisitos do documento: a prioridade vem do protótipo do Figma.
+
+
+class PrioridadeEntregaView(APIView):
+    """
+    EXTRA (protótipo) — PUT /api/entregas/<id>/prioridade/
+
+    O orientador marca a prioridade da entrega na Fila de revisão: alta, media,
+    baixa ou sem_prioridade. É só dele (o aluno nunca vê) e não é mudança de
+    estado, então não gera Evento.
+    RNF04: exclusivo de orientadores. RN05: só o orientador ativo do TCC.
+    """
+
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def put(self, request, entrega_id):
+        serializer = NovaPrioridadeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        entrega = get_object_or_404(Entrega, id=entrega_id)
+        nivel = services.definir_prioridade(
+            orientador=request.user,
+            entrega=entrega,
+            nivel=serializer.validated_data["prioridade"],
+        )
+        return Response({"prioridade": nivel})
+
+
+# ---------------------------------------------------------------- Sprint 4: trabalho final
+
+
+class TrabalhoFinalAlunoView(APIView):
+    """
+    US18 — GET e POST /api/trabalho-final/ (aluno).
+
+    GET: estado do trabalho final, entregas que ainda impedem o envio (RN16) e o trabalho
+    com versões e pareceres. POST (multipart, campo `arquivo`): envia o PDF, o primeiro ou
+    uma nova versão depois de correção/reprovação (RN13, RN18). RNF04: só alunos.
+    """
+
+    permission_classes = [IsAuthenticated, EhAluno]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get(self, request):
+        tcc = TCC.objects.filter(aluno=request.user).first()
+        if tcc is None:
+            return Response(
+                {
+                    "estado": "nao_enviado",
+                    "estado_rotulo": "Não enviado",
+                    "pode_enviar": False,
+                    "pendentes": [],
+                    "trabalho": None,
+                }
+            )
+        return Response(situacao_do_trabalho_final_do_aluno(tcc, {"request": request}))
+
+    @traduzir_erros_de_dominio
+    def post(self, request):
+        serializer = EnvioDeVersaoSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        services.enviar_trabalho_final(
+            aluno=request.user, arquivo=serializer.validated_data["arquivo"]
+        )
+        tcc = TCC.objects.get(aluno=request.user)
+        return Response(
+            situacao_do_trabalho_final_do_aluno(tcc, {"request": request}),
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class TrabalhoFinalOrientadorView(APIView):
+    """
+    US19 — GET /api/orientandos/<tcc_id>/trabalho-final/
+
+    O trabalho final aberto pelo orientador, com as ações possíveis agora. Responde
+    `trabalho: null` enquanto o aluno não enviou. RNF04: só orientadores; RN05: só o ativo.
+    """
+
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    @traduzir_erros_de_dominio
+    def get(self, request, tcc_id):
+        tcc = get_object_or_404(TCC.objects.select_related("aluno"), id=tcc_id)
+        trabalho = services.consultar_trabalho_final(orientador=request.user, tcc=tcc)
+        return Response(
+            {
+                "aluno": {"id": tcc.aluno.id, "nome": tcc.aluno.nome},
+                "trabalho": (
+                    TrabalhoFinalSerializer(trabalho, context={"request": request}).data
+                    if trabalho
+                    else None
+                ),
+            }
+        )
+
+
+class _AcaoDoTrabalhoFinalView(APIView):
+    """Base das quatro ações do orientador (US19, US20): busca o trabalho e devolve o novo estado."""
+
+    permission_classes = [IsAuthenticated, EhOrientador]
+
+    def _trabalho(self, trabalho_id):
+        return get_object_or_404(TrabalhoFinal, id=trabalho_id)
+
+    def _resposta(self, request, trabalho):
+        trabalho.refresh_from_db()
+        return Response(TrabalhoFinalSerializer(trabalho, context={"request": request}).data)
+
+
+class AprovarTrabalhoFinalView(_AcaoDoTrabalhoFinalView):
+    """US19 CA1 — POST /api/trabalho-final/<id>/aprovar/"""
+
+    @traduzir_erros_de_dominio
+    def post(self, request, trabalho_id):
+        trabalho = self._trabalho(trabalho_id)
+        services.aprovar_trabalho_final(orientador=request.user, trabalho=trabalho)
+        return self._resposta(request, trabalho)
+
+
+class SolicitarCorrecaoTrabalhoFinalView(_AcaoDoTrabalhoFinalView):
+    """US19 CA2 — POST /api/trabalho-final/<id>/solicitar-correcao/  {comentario}"""
+
+    @traduzir_erros_de_dominio
+    def post(self, request, trabalho_id):
+        serializer = SolicitacaoCorrecaoSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        trabalho = self._trabalho(trabalho_id)
+        services.solicitar_correcao_trabalho_final(
+            orientador=request.user,
+            trabalho=trabalho,
+            comentario=serializer.validated_data["comentario"],
+        )
+        return self._resposta(request, trabalho)
+
+
+class ReprovarTrabalhoFinalView(_AcaoDoTrabalhoFinalView):
+    """US19 CA3, CA4 / RN17 — POST /api/trabalho-final/<id>/reprovar/  {justificativa}"""
+
+    @traduzir_erros_de_dominio
+    def post(self, request, trabalho_id):
+        serializer = ReprovacaoSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        trabalho = self._trabalho(trabalho_id)
+        services.reprovar_trabalho_final(
+            orientador=request.user,
+            trabalho=trabalho,
+            justificativa=serializer.validated_data["justificativa"],
+        )
+        return self._resposta(request, trabalho)
+
+
+class EnviarTrabalhoFinalABancaView(_AcaoDoTrabalhoFinalView):
+    """US20 / RN12 — POST /api/trabalho-final/<id>/enviar-a-banca/"""
+
+    @traduzir_erros_de_dominio
+    def post(self, request, trabalho_id):
+        trabalho = self._trabalho(trabalho_id)
+        services.enviar_trabalho_final_a_banca(orientador=request.user, trabalho=trabalho)
+        return self._resposta(request, trabalho)

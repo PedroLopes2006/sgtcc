@@ -1,34 +1,50 @@
+import Carregando from '../../components/Carregando'
 import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import api, { mensagemDeErro } from '../../api'
 import Estado from '../../components/Estado'
-import Layout from '../../components/Layout'
+import LayoutOrientador from '../../components/LayoutOrientador'
 import LinkVersao from '../../components/LinkVersao'
+import MenuMais from '../../components/MenuMais'
+import SemResultados from '../../components/SemResultados'
 import Modal from '../../components/Modal'
-import { dataCurta, iniciais } from '../../formato'
+import Toast from '../../components/Toast'
+import Avatar from '../../components/Avatar'
+import ConfirmarAcao from '../../components/ConfirmarAcao'
+import { dataCurta, semAcento } from '../../formato'
 
 /**
  * US04 — a avaliação do tema sai desta tabela, num modal, como no protótipo.
  *
  * Não existe uma "fila de temas" separada: o orientador vê todos os
  * orientandos e age na linha de quem está com tema pendente. A "Fila de
- * revisão" do protótipo é de entregas (US09), e entra num próximo sprint.
+ * revisão" do protótipo é de entregas (US09) e tem tela própria (FilaRevisao).
  *
  * US10 — a entrega pronta para revisão ganha "Iniciar revisão" na linha.
  * US11 — a entrega em revisão ganha "Solicitar correção", num modal com o
  * comentário obrigatório (RN07). Quem diz qual entrega espera o orientador é
  * a API (`entrega_para_revisao`); a tela só liga o botão do estado certo.
+ * US11 / RF10 — "Adicionar comentário" registra um comentário a mais, sem mudar
+ * o estado, para complementar ou corrigir o anterior (RN14: o comentário nunca
+ * é editado). A entrega vem em `entrega_para_comentario`, só a primeira pendente
+ * (RN06), em revisão ou com correção solicitada.
  *
  * Junto dos botões, o link "Abrir versão N" leva ao PDF da versão atual dessa
  * entrega, para o orientador ler o documento antes de decidir.
  */
 export default function Orientandos() {
+  const [reatribuindo, setReatribuindo] = useState(null)
+  const [agindo, setAgindo] = useState(null)
   const [linhas, setLinhas] = useState([])
   const [carregando, setCarregando] = useState(true)
   const [erro, setErro] = useState('')
   const [aviso, setAviso] = useState('')
   const [avaliando, setAvaliando] = useState(null)
   const [corrigindo, setCorrigindo] = useState(null)
+  const [comentando, setComentando] = useState(null)
   const [iniciando, setIniciando] = useState(null) // id da entrega em andamento
+  const [filtro, setFiltro] = useState('todos')
+  const [busca, setBusca] = useState('')
 
   const carregar = useCallback(async () => {
     try {
@@ -61,43 +77,124 @@ export default function Orientandos() {
     }
   }
 
+  // EXTRA (fora dos requisitos) — aprovar não tem volta (RN06): pede confirmação.
+  const [pedido, setPedido] = useState(null)
+
+  function pedirConclusao(entrega, acao) {
+    setPedido({
+      titulo: 'Aprovar a entrega?',
+      texto: `"${entrega.titulo}" passa a concluída e o aluno é avisado. Isso libera a próxima etapa e não pode ser desfeito.`,
+      rotulo: 'Aprovar entrega',
+      entrega,
+      acao,
+    })
+  }
+
+  /** US12 CA1–CA2 / RF11, RF16–18 / RN05–06, RN10 / RNF04, RNF12. O envio à banca é do trabalho final (US20). */
+  async function concluirAcao(entrega, acao) {
+    setAgindo(entrega.id)
+    setErro('')
+    setAviso('')
+    try {
+      await api.post(`/entregas/${entrega.id}/${acao}/`)
+      // EXTRA (fora dos requisitos): aviso discreto de conclusão.
+      setAviso(`"${entrega.titulo}" concluída. O aluno foi avisado.`)
+      await carregar()
+    } catch (e) {
+      setErro(mensagemDeErro(e, 'Não foi possível concluir a ação.'))
+    } finally {
+      setAgindo(null)
+    }
+  }
+
   const pendentes = linhas.filter((l) => l.aguarda_avaliacao_de_tema).length
-  const itens = [
-    { rotulo: 'Fila de revisão', icone: '▤' },
-    {
-      rotulo: 'Orientandos',
-      icone: '◍',
-      para: '/orientador',
-      exato: true,
-      contador: linhas.length || undefined,
-    },
-    { rotulo: 'Perfil', icone: '◎' },
+  const emAtraso = linhas.filter((l) => l.prazo_vencido).length
+  // US09 — a fila é a mesma regra de `entrega_para_revisao` (só a primeira pendente,
+  // se estiver pronta), então o contador sai destes dados, sem outra requisição.
+  const naFila = linhas.filter(
+    (l) => l.entrega_para_revisao?.estado === 'pronto_para_revisao',
+  ).length
+
+  // EXTRA (fora dos requisitos) — filtros e busca sobre o que a tela já carregou.
+  // Quem manda no que existe e na ordem é a API; aqui só se esconde o que não interessa.
+  const filtros = [
+    { codigo: 'todos', rotulo: 'Todos', quantos: linhas.length },
+    { codigo: 'revisar', rotulo: 'Para revisar', quantos: naFila },
+    { codigo: 'temas', rotulo: 'Temas a avaliar', quantos: pendentes },
+    { codigo: 'atraso', rotulo: 'Em atraso', quantos: emAtraso },
   ]
+  const passaNoFiltro = {
+    todos: () => true,
+    revisar: (l) => l.entrega_para_revisao?.estado === 'pronto_para_revisao',
+    temas: (l) => l.aguarda_avaliacao_de_tema,
+    atraso: (l) => l.prazo_vencido,
+  }[filtro]
+  const termo = semAcento(busca.trim())
+  const visiveis = linhas.filter(
+    (l) =>
+      passaNoFiltro(l) &&
+      (!termo || semAcento(`${l.aluno?.nome} ${l.tema?.titulo || ''}`).includes(termo)),
+  )
 
   return (
-    <Layout itens={itens}>
+    <LayoutOrientador orientandos={linhas.length} fila={naFila} temas={pendentes} linhas={linhas}>
       <div className="cabecalho-pagina">
         <h1>Orientandos</h1>
         {pendentes > 0 && (
           <span className="estado">
-            <span className="ponto aguardando" aria-hidden="true" />
+            <span className="ponto proposto" aria-hidden="true" />
             {pendentes} {pendentes === 1 ? 'tema aguardando' : 'temas aguardando'}
           </span>
         )}
       </div>
 
-      {aviso && <p className="aviso">{aviso}</p>}
-      {erro && <p className="erro">{erro}</p>}
+      <Toast mensagem={aviso} aoFechar={() => setAviso('')} />
+      {erro && <p className="erro" role="alert">{erro}</p>}
 
       {carregando ? (
-        <p className="carregando">Carregando…</p>
+        <Carregando />
       ) : linhas.length === 0 ? (
         <div className="vazio">
           <strong>Você ainda não tem orientandos</strong>
           <span>Quando um aluno indicar você ao propor o tema, ele aparece aqui.</span>
         </div>
       ) : (
-        <table className="tabela">
+        <>
+        <div className="filtros-barra">
+          <div className="filtros" role="group" aria-label="Filtrar orientandos">
+            {filtros.map(({ codigo, rotulo, quantos }) => (
+              <button
+                key={codigo}
+                type="button"
+                className="filtro"
+                aria-pressed={filtro === codigo}
+                onClick={() => setFiltro(codigo)}
+              >
+                {rotulo}
+                <span className="filtro-numero">{quantos}</span>
+              </button>
+            ))}
+          </div>
+          <div className="busca">
+            <input
+              type="search"
+              aria-label="Buscar orientando"
+              placeholder="Buscar por aluno ou tema"
+              value={busca}
+              onChange={(e) => setBusca(e.target.value)}
+            />
+          </div>
+        </div>
+        {visiveis.length === 0 ? (
+          <SemResultados
+            texto="Troque o filtro ou limpe a busca para ver os outros."
+            aoLimpar={() => {
+              setFiltro('todos')
+              setBusca('')
+            }}
+          />
+        ) : (
+        <table className="tabela tabela-cartoes">
           <thead>
             <tr>
               <th>Orientando</th>
@@ -109,31 +206,70 @@ export default function Orientandos() {
             </tr>
           </thead>
           <tbody>
-            {linhas.map((linha) => (
+            {visiveis.map((linha) => (
               <tr key={linha.id}>
-                <td>
+                <td data-rotulo="Orientando">
                   <div className="celula-aluno">
-                    <span className="avatar">{iniciais(linha.aluno?.nome)}</span>
+                    <Avatar nome={linha.aluno?.nome} />
                     <div>
                       <div>{linha.aluno?.nome}</div>
                       <div className="tema">{linha.tema?.titulo || 'Sem tema'}</div>
                     </div>
                   </div>
                 </td>
-                <td>{linha.fase_atual}</td>
-                <td>
+                <td data-rotulo="Fase atual">{linha.fase_atual}</td>
+                <td data-rotulo="Estado">
                   <Estado codigo={linha.estado.codigo} rotulo={linha.estado.rotulo} />
                 </td>
-                <td className="numerico">
-                  {linha.progresso.total === 0
-                    ? '—'
-                    : `${linha.progresso.concluidas} de ${linha.progresso.total}`}
+                <td className="numerico" data-rotulo="Progresso">
+                  {linha.progresso.total === 0 ? (
+                    '—'
+                  ) : (
+                    <div className="progresso-celula">
+                      <span>{`${linha.progresso.concluidas} de ${linha.progresso.total}`}</span>
+                      <span className="barra-progresso" aria-hidden="true">
+                        <span
+                          style={{
+                            width: `${Math.round((linha.progresso.concluidas / linha.progresso.total) * 100)}%`,
+                          }}
+                        />
+                      </span>
+                    </div>
+                  )}
                 </td>
-                <td className={linha.prazo_vencido ? 'numerico prazo-vencido' : 'numerico'}>
+                {/* US14 CA2 — prazo vencido: data em vermelho e um ponto vermelho próprio,
+                    separado do ponto do estado (que mantém a cor do estado). */}
+                <td className={linha.prazo_vencido ? 'numerico prazo-vencido' : 'numerico'} data-rotulo="Prazo">
+                  {linha.prazo_vencido && (
+                    <span
+                      className="marcador-vencido"
+                      role="img"
+                      aria-label="Prazo vencido"
+                      title="Prazo vencido"
+                    />
+                  )}
                   {dataCurta(linha.prazo)}
                 </td>
-                <td>
+                <td className="celula-acoes">
                   <div className="acoes-linha">
+                    {/* US12 CA1–CA2 / RN06 */}
+                    {linha.entrega_para_revisao?.estado === 'em_revisao' && (
+                      <button onClick={() => pedirConclusao(linha.entrega_para_revisao, 'aprovar')}
+                        disabled={agindo === linha.entrega_para_revisao.id}
+                        aria-label={`Aprovar entrega ${linha.entrega_para_revisao.titulo}`}>
+                        Aprovar entrega
+                      </button>
+                    )}
+                    {/* US19, US20 — o trabalho final enviado pelo aluno */}
+                    {linha.trabalho_final && (
+                      <Link
+                        className="contorno"
+                        to={`/orientador/orientandos/${linha.id}/trabalho-final`}
+                        aria-label={`Trabalho final de ${linha.aluno?.nome}`}
+                      >
+                        Trabalho final
+                      </Link>
+                    )}
                     {linha.aguarda_avaliacao_de_tema && (
                       <button className="contorno" onClick={() => setAvaliando(linha)}>
                         Avaliar tema
@@ -143,6 +279,16 @@ export default function Orientandos() {
                       versao={linha.entrega_para_revisao?.versao_atual}
                       titulo={linha.entrega_para_revisao?.titulo}
                     />
+                    {/* EXTRA (protótipo, fora dos requisitos) — tela de Revisão da entrega. */}
+                    {(linha.entrega_para_revisao || linha.entrega_para_comentario) && (
+                      <Link
+                        className="contorno"
+                        to={`/orientador/entregas/${(linha.entrega_para_revisao || linha.entrega_para_comentario).id}`}
+                        aria-label={`Abrir revisão de ${(linha.entrega_para_revisao || linha.entrega_para_comentario).titulo}`}
+                      >
+                        Abrir revisão
+                      </Link>
+                    )}
                     {/* US10 CA1 — só a entrega pronta para revisão pode ser aberta (RN06). */}
                     {linha.entrega_para_revisao?.estado === 'pronto_para_revisao' && (
                       <button
@@ -154,24 +300,57 @@ export default function Orientandos() {
                         {iniciando === linha.entrega_para_revisao.id ? 'Iniciando…' : 'Iniciar revisão'}
                       </button>
                     )}
-                    {/* US11 CA1 — só a entrega em revisão pede correção (RN06). */}
-                    {linha.entrega_para_revisao?.estado === 'em_revisao' && (
-                      <button
-                        className="contorno"
-                        onClick={() => setCorrigindo(linha)}
-                        aria-label={`Solicitar correção de ${linha.entrega_para_revisao.titulo}`}
-                      >
-                        Solicitar correção
+                    {/* O que se faz menos, ou só às vezes, fica no "Mais ações". */}
+                    <MenuMais rotulo={`Mais ações de ${linha.aluno?.nome}`}>
+                      {/* US11 CA1 — só a entrega em revisão pede correção (RN06). */}
+                      {linha.entrega_para_revisao?.estado === 'em_revisao' && (
+                        <button
+                          className="contorno"
+                          onClick={() => setCorrigindo(linha)}
+                          aria-label={`Solicitar correção de ${linha.entrega_para_revisao.titulo}`}
+                        >
+                          Solicitar correção
+                        </button>
+                      )}
+                      {/* US11 / RF10 / RN14 — comentário a mais, sem mudar o estado (RN06). */}
+                      {linha.entrega_para_comentario && (
+                        <button
+                          className="contorno"
+                          onClick={() => setComentando(linha)}
+                          aria-label={`Adicionar comentário em ${linha.entrega_para_comentario.titulo}`}
+                        >
+                          Adicionar comentário
+                        </button>
+                      )}
+                      {/* US15 CA1–CA2 / RF14 / RN08 / RNF04 */}
+                      <Link to={`/orientador/orientandos/${linha.id}/historico`}>Histórico</Link>
+                      <button className="contorno" onClick={() => setReatribuindo(linha)}>
+                        Reatribuir
                       </button>
-                    )}
+                    </MenuMais>
                   </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+        )}
+        </>
       )}
 
+      <ConfirmarAcao
+        pedido={pedido}
+        aoCancelar={() => setPedido(null)}
+        aoConfirmar={() => {
+          const { entrega, acao } = pedido
+          setPedido(null)
+          concluirAcao(entrega, acao)
+        }}
+      />
+      {reatribuindo && (
+        <ModalReatribuir linha={reatribuindo} aoFechar={() => setReatribuindo(null)}
+          aoConcluir={async () => { setReatribuindo(null); await carregar() }} />
+      )}
       {avaliando && (
         <ModalAvaliarTema
           linha={avaliando}
@@ -194,7 +373,19 @@ export default function Orientandos() {
           }}
         />
       )}
-    </Layout>
+      {comentando && (
+        <ModalComentarioAdicional
+          linha={comentando}
+          aoFechar={() => setComentando(null)}
+          aoConcluir={async () => {
+            const { titulo } = comentando.entrega_para_comentario
+            setComentando(null)
+            setAviso(`Comentário adicionado em "${titulo}". O aluno foi avisado.`)
+            await carregar()
+          }}
+        />
+      )}
+    </LayoutOrientador>
   )
 }
 
@@ -226,7 +417,7 @@ function ModalSolicitarCorrecao({ linha, aoFechar, aoConcluir }) {
   return (
     <Modal titulo="Solicitar correção" aoFechar={aoFechar}>
       <div className="modal-autor">
-        <span className="avatar">{iniciais(aluno?.nome)}</span>
+        <Avatar nome={aluno?.nome} />
         <div>
           <div>{aluno?.nome}</div>
           <div className="quando">{entrega.titulo}</div>
@@ -243,7 +434,7 @@ function ModalSolicitarCorrecao({ linha, aoFechar, aoConcluir }) {
         </div>
       )}
 
-      {erro && <p className="erro">{erro}</p>}
+      {erro && <p className="erro" role="alert">{erro}</p>}
 
       <form onSubmit={enviar}>
         <div className="campo">
@@ -269,6 +460,97 @@ function ModalSolicitarCorrecao({ linha, aoFechar, aoConcluir }) {
           </button>
           <button type="submit" disabled={enviando}>
             {enviando ? 'Enviando…' : 'Solicitar correção'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
+/**
+ * US11 / RF10 — comentário a mais, sem mudar o estado da entrega.
+ *
+ * RN14: o comentário anterior nunca é editado, então o ajuste vira um novo. A
+ * lista do que já foi escrito aparece acima do campo, só para leitura.
+ * RN07: o texto é obrigatório; a mensagem aparece ao tentar enviar vazio.
+ */
+function ModalComentarioAdicional({ linha, aoFechar, aoConcluir }) {
+  const { aluno, entrega_para_comentario: entrega } = linha
+  const anteriores = entrega.comentarios || []
+  const [comentario, setComentario] = useState('')
+  const [erro, setErro] = useState('')
+  const [enviando, setEnviando] = useState(false)
+
+  async function enviar(evento) {
+    evento.preventDefault()
+    if (!comentario.trim()) {
+      setErro('Escreva um comentário para adicioná-lo.')
+      return
+    }
+    setErro('')
+    setEnviando(true)
+    try {
+      await api.post(`/entregas/${entrega.id}/comentarios/`, { comentario })
+      await aoConcluir()
+    } catch (e) {
+      setErro(mensagemDeErro(e, 'Não foi possível adicionar o comentário.'))
+      setEnviando(false)
+    }
+  }
+
+  return (
+    <Modal titulo="Adicionar comentário" aoFechar={aoFechar}>
+      <div className="modal-autor">
+        <Avatar nome={aluno?.nome} />
+        <div>
+          <div>{aluno?.nome}</div>
+          <div className="quando">{entrega.titulo}</div>
+        </div>
+      </div>
+
+      {anteriores.length > 0 && (
+        <div className="bloco-leitura">
+          <div className="rotulo">Comentários anteriores</div>
+          {anteriores.map((anterior) => (
+            <div className="comentario-correcao" key={anterior.id}>
+              <div>{anterior.texto}</div>
+              <div className="rotulo">
+                {anterior.autor?.nome}
+                {anterior.versao && ` · versão ${anterior.versao}`}
+                {` · ${dataCurta(anterior.data_criacao)}`}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {erro && <p className="erro" role="alert">{erro}</p>}
+
+      <form onSubmit={enviar}>
+        <div className="campo">
+          <label htmlFor="comentario-adicional">Novo comentário</label>
+          <textarea
+            id="comentario-adicional"
+            rows={5}
+            value={comentario}
+            onChange={(e) => {
+              setComentario(e.target.value)
+              setErro('')
+            }}
+            placeholder="Complemente ou corrija o que já escreveu"
+          />
+          <p className="ajuda">
+            Os comentários anteriores não são alterados. O aluno recebe este junto com a
+            notificação.
+          </p>
+        </div>
+
+        <div className="barra-acoes">
+          <button type="button" className="contorno" onClick={aoFechar} disabled={enviando}>
+            Cancelar
+          </button>
+          <button type="submit" disabled={enviando}>
+            {enviando ? 'Enviando…' : 'Adicionar comentário'}
           </button>
         </div>
       </form>
@@ -311,7 +593,7 @@ function ModalAvaliarTema({ linha, aoFechar, aoConcluir }) {
   return (
     <Modal titulo="Avaliar tema" aoFechar={aoFechar}>
       <div className="modal-autor">
-        <span className="avatar">{iniciais(aluno?.nome)}</span>
+        <Avatar nome={aluno?.nome} />
         <div>
           <div>{aluno?.nome}</div>
           <div className="quando">Proposto em {dataCurta(tema.data_proposta)}</div>
@@ -328,7 +610,7 @@ function ModalAvaliarTema({ linha, aoFechar, aoConcluir }) {
         <div>{tema.descricao}</div>
       </div>
 
-      {erro && <p className="erro">{erro}</p>}
+      {erro && <p className="erro" role="alert">{erro}</p>}
 
       {pedindoAjuste ? (
         <form onSubmit={solicitarAjuste}>
@@ -374,4 +656,50 @@ function ModalAvaliarTema({ linha, aoFechar, aoConcluir }) {
       )}
     </Modal>
   )
+}
+
+
+/** US15 CA1–CA3 / RF14 / RN05, RN08–10, RN15 / RNF04: escolhe o novo orientador. */
+function ModalReatribuir({ linha, aoFechar, aoConcluir }) {
+  const [orientadores, setOrientadores] = useState([])
+  const [destino, setDestino] = useState('')
+  const [erro, setErro] = useState('')
+  const [enviando, setEnviando] = useState(false)
+  useEffect(() => {
+    let ativo = true
+    api.get('/orientadores/').then(({ data }) => {
+      if (ativo) setOrientadores(data.filter(o => o.id !== linha.tema?.orientador?.id))
+    }).catch(e => { if (ativo) setErro(mensagemDeErro(e, 'Não foi possível carregar os orientadores.')) })
+    return () => { ativo = false }
+  }, [linha])
+
+  /** US15 CA1–CA3 / RF14 / RN08–10, RN15 / RNF04: confirma a reatribuição via API. */
+  async function enviar(evento) {
+    evento.preventDefault()
+    setEnviando(true)
+    setErro('')
+    try {
+      await api.post(`/orientandos/${linha.id}/reatribuir/`, { novo_orientador: Number(destino) })
+      await aoConcluir()
+    } catch (e) {
+      setErro(mensagemDeErro(e, 'Não foi possível reatribuir a orientação.'))
+      setEnviando(false)
+    }
+  }
+  return <Modal titulo="Reatribuir" aoFechar={aoFechar}>
+    {erro && <p className="erro" role="alert">{erro}</p>}
+    <form onSubmit={enviar}>
+      <div className="campo">
+        <label htmlFor="novo-orientador">Orientador</label>
+        <select id="novo-orientador" value={destino} onChange={e => setDestino(e.target.value)} required>
+          <option value="">Selecione um orientador</option>
+          {orientadores.map(o => <option key={o.id} value={o.id}>{o.nome}</option>)}
+        </select>
+      </div>
+      <div className="barra-acoes">
+        <button type="button" className="contorno" onClick={aoFechar} disabled={enviando}>Cancelar</button>
+        <button type="submit" disabled={enviando || !destino}>Reatribuir</button>
+      </div>
+    </form>
+  </Modal>
 }
