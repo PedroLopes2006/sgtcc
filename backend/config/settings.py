@@ -18,10 +18,14 @@ SECRET_KEY = os.environ.get(
     "DJANGO_SECRET_KEY", "dev-chave-insegura-apenas-local-trocar-em-producao"
 )
 DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
-ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",") if h.strip()]
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get(
+    "DJANGO_ALLOWED_HOSTS", "*").split(",") if h.strip()]
 
-# O Render publica o host do serviço nesta variável.
-_host_externo = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+# O Render e o Railway publicam o host do serviço nesta variável.
+_host_externo = (
+    os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+    or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+)
 if _host_externo and _host_externo not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append(_host_externo)
 
@@ -158,7 +162,8 @@ MEDIA_ROOT = BASE_DIR / "media"
 
 # US06 — limites do arquivo de versão.
 VERSAO_EXTENSOES = (".pdf",)
-VERSAO_TAMANHO_MAXIMO = int(os.environ.get("VERSAO_TAMANHO_MAXIMO_MB", "10")) * 1024 * 1024
+VERSAO_TAMANHO_MAXIMO = int(os.environ.get(
+    "VERSAO_TAMANHO_MAXIMO_MB", "10")) * 1024 * 1024
 
 # Com as credenciais S3 definidas, os arquivos vão para o Supabase Storage.
 # Sem elas, ficam em disco — o que serve para desenvolvimento, mas não para o
@@ -183,7 +188,8 @@ if _bucket:
         },
     }
 else:
-    _armazenamento_de_arquivos = {"BACKEND": "django.core.files.storage.FileSystemStorage"}
+    _armazenamento_de_arquivos = {
+        "BACKEND": "django.core.files.storage.FileSystemStorage"}
 
 STORAGES = {
     "default": _armazenamento_de_arquivos,
