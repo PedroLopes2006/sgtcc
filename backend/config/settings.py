@@ -22,7 +22,8 @@ if _env_local.exists():
         _linha = _linha.strip()
         if _linha and not _linha.startswith("#") and "=" in _linha:
             _chave, _valor = _linha.split("=", 1)
-            os.environ.setdefault(_chave.strip(), _valor.strip().strip('"').strip("'"))
+            os.environ.setdefault(
+                _chave.strip(), _valor.strip().strip('"').strip("'"))
 
 SECRET_KEY = os.environ.get(
     "DJANGO_SECRET_KEY", "dev-chave-insegura-apenas-local-trocar-em-producao"
